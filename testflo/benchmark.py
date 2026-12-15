@@ -1,9 +1,10 @@
 import sys
 import time
 
+
 class BenchmarkWriter(object):
     """Writes benchmark data to a file for postprocessing.
-       Data is written as comma separated values (CSV)
+    Data is written as comma separated values (CSV)
     """
 
     def __init__(self, stream=sys.stdout):
@@ -25,14 +26,9 @@ class BenchmarkWriter(object):
 
     def _write_data(self, result):
         stream = self.stream
-        stream.write('%d,%s,%s,%f,%f,%f,%f,%f\n' % (
-            self.timestamp,
-            result.spec,
-            result.status,
-            result.elapsed(),
-            result.memory_usage,
-            result.load[0],
-            result.load[1],
-            result.load[2]
-        ))
+        stream.write(
+            f"{int(self.timestamp)},{result.spec},{result.status},"
+            f"{result.elapsed():f},{result.memory_usage:f},"
+            f"{result.load[0]:f},{result.load[1]:f},{result.load[2]:f}\n"
+        )
         stream.flush()

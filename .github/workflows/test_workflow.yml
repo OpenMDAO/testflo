@@ -58,7 +58,7 @@ jobs:
       - name: Install testflo
         run: |
           python -m pip install --upgrade pip
-          python -m pip install .
+          python -m pip install ".[test]"
 
       # Enable tmate debugging of manually-triggered workflows if the input option was provided
       #
@@ -84,14 +84,14 @@ jobs:
             exit 1
           fi
 
-          if [[ ! -n `grep "Ran 26 tests" testflo_report.out` ]]; then
-            echo "Expected 26 tests."
-            exit 26
+          if [[ ! -n `grep "Ran 62 tests" testflo_report.out` ]]; then
+            echo "Expected 62 tests."
+            exit 62
           fi
 
-          if [[ ! -n `grep "Passed:  7" testflo_report.out` ]]; then
-            echo "Expected 7 tests to pass."
-            exit 7
+          if [[ ! -n `grep "Passed:  43" testflo_report.out` ]]; then
+            echo "Expected 43 tests to pass."
+            exit 43
           fi
 
           if [[ ! -n `grep "Failed:  8" testflo_report.out` ]]; then
@@ -118,14 +118,14 @@ jobs:
             exit 1
           fi
 
-          if [[ ! -n `grep "Ran 26 tests using 1 processes" testflo_report.out` ]]; then
-            echo "Expected 26 tests on one process."
-            exit 26
+          if [[ ! -n `grep "Ran 62 tests using 1 processes" testflo_report.out` ]]; then
+            echo "Expected 62 tests on one process."
+            exit 62
           fi
 
-          if [[ ! -n `grep "Passed:  7" testflo_report.out` ]]; then
-            echo "Expected 7 tests to pass."
-            exit 7
+          if [[ ! -n `grep "Passed:  43" testflo_report.out` ]]; then
+            echo "Expected 43 tests to pass."
+            exit 43
           fi
 
           if [[ ! -n `grep "Failed:  8" testflo_report.out` ]]; then
@@ -140,6 +140,16 @@ jobs:
 
           grep "Deprecations Report" dep.txt
           rm dep.txt
+
+      - name: Run tests from checkout root
+        run: |
+          RC=0
+          testflo . --outfile checkout_report.out || RC=$?
+          test "$RC" -eq 1
+          grep -q "Ran 62 tests" checkout_report.out
+          grep -q "Passed:  43" checkout_report.out
+          grep -q "Failed:  8" checkout_report.out
+          grep -q "Skipped: 11" checkout_report.out
 
       - name: Notify slack of failure
         uses: act10ns/slack@v2.0.0

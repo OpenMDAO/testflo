@@ -4,6 +4,7 @@ from testflo.util import _get_parser
 
 _options = None
 
+
 def get_options(args=None):
     global _options
     if _options is None:

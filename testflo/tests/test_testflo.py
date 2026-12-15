@@ -1,7 +1,7 @@
-
 import os
 
 import unittest
+
 
 class TestfloTestCase(unittest.TestCase):
     def test_ok(self):
@@ -26,17 +26,17 @@ class TestfloTestCase(unittest.TestCase):
     def test_skip(self):
         self.fail("This test should have been skipped.")
 
-class TestfloTestCaseWFixture(unittest.TestCase):
 
+class TestfloTestCaseWFixture(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.pid = os.getpid()
-        print("setting up %s, pid=%d" % (cls.__name__, cls.pid))
+        print(f"setting up {cls.__name__}, pid={cls.pid}")
 
     @classmethod
     def tearDownClass(cls):
         assert os.getpid() == cls.pid
-        print("tearing down %s, pid=%d" % (cls.__name__, cls.pid))
+        print(f"tearing down {cls.__name__}, pid={cls.pid}")
 
     def test_tcase_grouped_ok(self):
         assert os.getpid() == self.pid
@@ -84,7 +84,9 @@ class TestSubTests(unittest.TestCase):
         for state in sales_tax:
             precalculated_price[state] = {}
             for item in base_price:
-                precalculated_price[state][item] = (1.0 + sales_tax[state]) * base_price[item]
+                precalculated_price[state][item] = (
+                    1.0 + sales_tax[state]
+                ) * base_price[item]
 
         # Intentionally mess up michigan price for gum and ohio price for eggs
         precalculated_price["Michigan"]["gum"] = 100.0

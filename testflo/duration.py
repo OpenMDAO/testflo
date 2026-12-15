@@ -1,6 +1,7 @@
 import sys
 import os
 
+
 class DurationSummary(object):
     """Writes a summary of the tests taking the longest time."""
 
@@ -20,14 +21,14 @@ class DurationSummary(object):
         write = self.stream.write
         mintime = self.options.durations_min
 
-        if mintime > 0.:
-            title = " Max duration tests with duration >= {} sec ".format(mintime)
+        if mintime > 0.0:
+            title = f" Max duration tests with duration >= {mintime} sec "
         else:
             title = " Max duration tests "
 
         eqs = "=" * 16
 
-        write("\n\n{}{}{}\n\n".format(eqs, title, eqs))
+        write(f"\n\n{eqs}{title}{eqs}\n\n")
         count = self.options.durations
 
         for spec, duration in sorted(durations, key=lambda t: t[1], reverse=True):
@@ -35,9 +36,9 @@ class DurationSummary(object):
                 break
 
             if spec.startswith(self.startdir):
-                spec = spec[len(self.startdir):]
+                spec = spec[len(self.startdir) :]
 
-            write("{:8.3f} sec - {}\n".format(duration, spec))
+            write(f"{duration:8.3f} sec - {spec}\n")
 
             count -= 1
             if count <= 0:

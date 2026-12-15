@@ -22,15 +22,14 @@ The get_iter function should expect to receive an iterator over Test objects
 and should return an iterator over Test objects.
 
 """
+
 from __future__ import print_function
 
 import os
 import sys
 import time
-import warnings
-import multiprocessing
 
-from fnmatch import fnmatch, fnmatchcase
+from functools import partial
 
 import testflo
 from testflo.runner import ConcurrentTestRunner
@@ -39,13 +38,16 @@ from testflo.benchmark import BenchmarkWriter
 from testflo.summary import ResultSummary
 from testflo.deprecations import DeprecationsReport
 from testflo.duration import DurationSummary
-from testflo.discover import TestDiscoverer
+from testflo.discover import make_discoverer, discover_in_subprocess
 from testflo.filters import TimeFilter, FailFilter
 from testflo.cover import setup_coverage, finalize_coverage
 
 from testflo.util import read_config_file, read_test_file
+from testflo.procs import annotated_spec, available_cores
 from testflo.options import get_options
+from testflo.test import _current_test
 from testflo.qman import get_server_queue
+
 try:
     import coverage
 except ImportError:
@@ -59,12 +61,8 @@ def dryrun(input_iter):
     for tests in input_iter:
         for test in tests:
             if test.status is None:
-                test.status = 'OK'
-            if test.nprocs > 1:
-                spec = f"{test.spec}  # mpi, nprocs={test.nprocs}"
-            else:
-                spec = test.spec
-            print(spec)
+                test.status = "OK"
+            print(annotated_spec(test))
             yield test
 
 
@@ -91,16 +89,16 @@ def run_pipeline(source, pipe, disallow_skipped):
     iters = [source]
 
     # give each object the iterator from upstream in the pipeline
-    for i,p in enumerate(pipe):
+    for i, p in enumerate(pipe):
         iters.append(p(iters[i]))
 
     n_failed = 0
     n_skipped = 0
     # iterate over the last iter in the pipeline and we're done
     for result in iters[-1]:
-        if result.status == 'FAIL' and not result.expected_fail:
+        if result.status == "FAIL" and not result.expected_fail:
             n_failed += 1
-        elif result.status == 'SKIP':
+        elif result.status == "SKIP":
             n_skipped += 1
 
     if n_failed > 0:
@@ -114,35 +112,49 @@ def run_pipeline(source, pipe, disallow_skipped):
 
 
 def main(args=None):
+    active_test = _current_test()
+    if active_test is not None:
+        # Some libraries execute sys.argv[0] with runpy. If that is the testflo
+        # launcher, starting another pool would recursively rerun the suite.
+        # A subprocess has its own process state and can still run testflo.
+        raise RuntimeError(
+            f"Cannot start a testflo run while executing test {active_test} in this process. "
+            "To run nested testflo commands, use a subprocess."
+        )
+
     if args is None:
         args = sys.argv[1:]
 
     options = get_options(args)
 
     if options.version:
-        print("testflo version %s" % testflo.__version__)
+        print(f"testflo version {testflo.__version__}")
         return 0
 
     nprocs = options.num_procs
+    group_by = options.group_by
 
     # read user prefs from ~/.testflo file.
     # create one if it doesn't exist
-    homedir = os.path.expanduser('~')
-    rcfile = os.path.join(homedir, '.testflo')
+    homedir = os.path.expanduser("~")
+    rcfile = os.path.join(homedir, ".testflo")
     if os.path.isfile(rcfile):
         read_config_file(rcfile, options)
     if options.cfg:
         read_config_file(options.cfg, options)
 
     if nprocs is None and options.num_procs is None:
-        try:
-            options.num_procs = multiprocessing.cpu_count()
-        except:
-            warnings.warn('CPU count could not be determined. Defaulting to 1')
-            options.num_procs = 1
+        options.num_procs = available_cores()
 
     if nprocs is not None:
         options.num_procs = nprocs
+    if group_by is not None:
+        options.group_by = group_by
+    options.group_by = options.group_by or "class"
+    if options.num_procs < 1:
+        raise ValueError("-n must be a positive integer")
+    if options.group_by not in ("class", "module", "test"):
+        raise ValueError("group_by must be class, module, or test")
 
     tests = options.tests
     if options.testfile:
@@ -151,68 +163,49 @@ def main(args=None):
     if not tests:
         tests = [os.getcwd()]
 
-    always_skip = {'site-packages', 'dist-packages', '__pycache__', 'build', '_build',
-                   '.pixi'}
-
-    def dir_exclude(d):
-        base = os.path.basename(d)
-        if base in always_skip:
-            return True
-
-        for skip in options.skip_dirs:
-            if fnmatch(base, skip):
-                return True
-        return False
-
     # set this so code will know when it's running under testflo
-    os.environ['TESTFLO_RUNNING'] = '1'
+    os.environ["TESTFLO_RUNNING"] = "1"
 
     if options.coverage or options.coveragehtml:
         cov_dir = options.cover_dir or os.getcwd()
         options.cover_dir = os.path.abspath(cov_dir)
         if options.cover_omits is None:
             options.cover_omits = []
-        options.cover_omits.append('*/testflo/*')
+        options.cover_omits.append("*/testflo/*")
 
         if not coverage:
             raise RuntimeError("coverage has not been installed.")
         if not options.coverpkgs:
-            raise RuntimeError("No packages specified for coverage. "
-                               "Use the --coverpkg option to add a package.")
+            raise RuntimeError(
+                "No packages specified for coverage. "
+                "Use the --coverpkg option to add a package."
+            )
 
         cov = setup_coverage(options)
     else:
         cov = None
 
     if options.noreport:
-        report_file = open(os.devnull, 'a')
+        report_file = open(os.devnull, "a")
     else:
-        report_file = open(options.outfile, 'w')
+        report_file = open(options.outfile, "w")
 
     if not options.test_glob:
-        options.test_glob = ['test*']
+        options.test_glob = ["test*"]
 
     if options.benchmark:
         options.num_procs = 1
         options.isolated = True
-        discoverer = TestDiscoverer(options, module_pattern='benchmark*.py',
-                                    func_match=lambda f: fnmatchcase(f, 'benchmark*'),
-                                    dir_exclude=dir_exclude)
-        benchmark_file = open(options.benchmarkfile, 'a')
+        benchmark_file = open(options.benchmarkfile, "a")
     else:
-        def func_matcher(funcname):
-            for pattern in options.excludes:
-                if fnmatchcase(funcname, pattern):
-                    return False
+        benchmark_file = open(os.devnull, "a")
 
-            for pattern in options.test_glob:
-                if fnmatchcase(funcname, pattern):
-                    return True
-
-            return False
-
-        discoverer = TestDiscoverer(options, dir_exclude=dir_exclude, func_match=func_matcher)
-        benchmark_file = open(os.devnull, 'a')
+    if options.pre_announce:
+        options.num_procs = 1
+    if options.num_procs > 1 and not options.dryrun:
+        discover = partial(discover_in_subprocess, options)
+    else:
+        discover = make_discoverer(options).get_iter
 
     retval = 0
 
@@ -224,14 +217,16 @@ def main(args=None):
 
     with report_file as report, benchmark_file as bdata:
         pipeline = [
-            discoverer.get_iter,
+            discover,
         ]
 
         if options.dryrun:
             pipeline.append(dryrun)
         else:
-            if options.pre_announce:
-                options.num_procs = 1
+            verbose = -1 if options.compact else int(options.verbose)
+            printers = [ResultPrinter(options, verbose=verbose)]
+            if not options.noreport:
+                printers.append(ResultPrinter(options, report, verbose=1))
 
             pipeline.append(ConcurrentTestRunner(options, queue, cov=cov).get_iter)
 
@@ -241,11 +236,7 @@ def main(args=None):
             if options.benchmark:
                 pipeline.append(BenchmarkWriter(stream=bdata).get_iter)
 
-            verbose = -1 if options.compact else int(options.verbose)
-
-            pipeline.append(ResultPrinter(options, verbose=verbose).get_iter)
-            if not options.noreport:
-                pipeline.append(ResultPrinter(options, report, verbose=1).get_iter)
+            pipeline.extend(printer.get_iter for printer in printers)
 
             # prevent subtests from appearing multiple times in summaries
             pipeline.append(DeDuper().get_iter)
@@ -264,13 +255,14 @@ def main(args=None):
 
         if options.save_fails or options.failfile:
             if options.failfile is None:  # user must have specified -f
-                options.failfile = 'failtests.in'
+                options.failfile = "failtests.in"
             pipeline.append(FailFilter(options.failfile).get_iter)
 
-        retval = run_pipeline(tests, pipeline, options.disallow_skipped)
-
-        if manager is not None:
-            manager.shutdown()
+        try:
+            retval = run_pipeline(tests, pipeline, options.disallow_skipped)
+        finally:
+            if manager is not None:
+                manager.shutdown()
 
     finalize_coverage(options, cov)
 
@@ -283,8 +275,8 @@ def run_tests(args=None):
     """
     if args is None:
         args = []
-    sys.exit(main(list(args) + [__import__('__main__').__file__]))
+    sys.exit(main(list(args) + [__import__("__main__").__file__]))
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     sys.exit(main())

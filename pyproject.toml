@@ -25,6 +25,9 @@ dependencies = [
     "coverage>=6.0",
 ]
 
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
 [project.scripts]
 testflo = "testflo.main:main"
 

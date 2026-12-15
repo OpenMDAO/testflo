@@ -1,16 +1,16 @@
-
 import sys
 
 from testflo.util import elapsed_str
 
 _result_map = {
-    ('FAIL', False): 'F',
-    ('FAIL', True): 'X',  # expected failure
-    ('SKIP', False): 'S',
-    ('SKIP', True): 'S',
-    ('OK', False): '.',
-    ('OK', True): 'U',  # unexpected success
+    ("FAIL", False): "F",
+    ("FAIL", True): "X",  # expected failure
+    ("SKIP", False): "S",
+    ("SKIP", True): "S",
+    ("OK", False): ".",
+    ("OK", True): "U",  # unexpected success
 }
+
 
 class ResultPrinter(object):
     """Prints the status and error message (if any) of each Test object
@@ -34,39 +34,44 @@ class ResultPrinter(object):
         stream = self.stream
 
         stats = elapsed_str(result.elapsed())
+        outcome = getattr(result, "pytest_outcome", None)
+        display_status = outcome or result.status
 
-        if ((result.expected_fail and result.status != 'FAIL') or
-            (not result.expected_fail and result.status == 'FAIL')):
+        if (result.expected_fail and result.status != "FAIL") or (
+            not result.expected_fail and result.status == "FAIL"
+        ):
             show_msg = True
         else:
             show_msg = False
 
         if (self.verbose == 0 and (result.err_msg and show_msg)) or self.verbose > 0:
+            mp_procs = getattr(result, "mp_procs", 0) or 0
             if result.mpi and result.nprocs > 0:
-                run_type = f'(mpi {result.nprocs}) '
+                if mp_procs > 1:
+                    run_type = f"(mpi {result.nprocs} x mp {mp_procs}) "
+                else:
+                    run_type = f"(mpi {result.nprocs}) "
+            elif mp_procs > 1:
+                run_type = f"(mp {mp_procs}) "
             elif result.isolated:
-                run_type = '(isolated) '
+                run_type = "(isolated) "
             else:
-                run_type = ''
+                run_type = ""
 
-            submsg = result.submsg if hasattr(result, 'submsg') else ''
+            submsg = result.submsg if hasattr(result, "submsg") else ""
             if result.err_msg:
-                stream.write("%s%s %s ... %s (%s, %d MB)\n%s\n" % (
-                                                     run_type,
-                                                     result.spec,
-                                                     submsg,
-                                                     result.status,
-                                                     stats, result.memory_usage,
-                                                     result.err_msg))
+                stream.write(
+                    f"{run_type}{result.spec} {submsg} ... {display_status} "
+                    f"({stats}, {int(result.memory_usage)} MB)\n{result.err_msg}\n"
+                )
             else:
-                stream.write("%s%s ... %s (%s, %d MB)\n" % (
-                                                    run_type,
-                                                    result.spec,
-                                                    result.status,
-                                                    stats, result.memory_usage))
+                stream.write(
+                    f"{run_type}{result.spec} ... {display_status} "
+                    f"({stats}, {int(result.memory_usage)} MB)\n"
+                )
         else:
-            stream.write(_result_map[(result.status, result.expected_fail)])
+            stream.write("U" if outcome == "XPASS" else _result_map[(result.status, result.expected_fail)])
             if self.options.pre_announce:
-                stream.write('\n')
+                stream.write("\n")
 
         stream.flush()
