@@ -42,7 +42,7 @@ from testflo.discover import make_discoverer, discover_in_subprocess
 from testflo.filters import TimeFilter, FailFilter
 from testflo.cover import setup_coverage, finalize_coverage
 
-from testflo.util import read_config_file, read_test_file
+from testflo.util import read_config_file, read_test_file, _cached_fpath2modpath
 from testflo.procs import annotated_spec, available_cores
 from testflo.options import get_options
 from testflo.test import _current_test
@@ -130,6 +130,9 @@ def main(args=None):
     if options.version:
         print(f"testflo version {testflo.__version__}")
         return 0
+
+    # Embedded callers can run again after changing the package layout.
+    _cached_fpath2modpath.cache_clear()
 
     nprocs = options.num_procs
     group_by = options.group_by

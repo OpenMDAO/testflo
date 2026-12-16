@@ -9,6 +9,7 @@ import inspect
 import importlib
 import warnings
 from importlib import import_module
+from functools import lru_cache
 
 from configparser import ConfigParser
 
@@ -500,15 +501,23 @@ def find_files(start, match=None, exclude=None, dirmatch=None, direxclude=None):
 
 
 def fpath2modpath(fpath):
-    """Given a module filename, return its full Python name including
-    enclosing packages. (based on existence of ``__init__.py`` files)
+    """Return a module's full name, including its enclosing packages.
+
+    Cache absolute filenames so relative paths remain correct after chdir.
+    The cache holds only path/name strings and is cleared for each testflo run.
     """
+    return _cached_fpath2modpath(abspath(fpath))
+
+
+@lru_cache(maxsize=2048)
+def _cached_fpath2modpath(fpath):
+    """Resolve an absolute filename using the current package layout."""
     if basename(fpath).startswith("__init__."):
         pnames = []
     else:
         pnames = [splitext(basename(fpath))[0]]
 
-    path = dirname(abspath(fpath))
+    path = dirname(fpath)
 
     while isfile(join(path, "__init__.py")):
         path, pname = split(path)
@@ -686,14 +695,21 @@ def read_config_file(cfgfile, options):
                 setattr(options, name, typ(optstr))
 
 
+@lru_cache(maxsize=1)
+def _memory_process(pid):
+    """Reuse a psutil handle, replacing inherited state when the PID changes."""
+    import psutil
+
+    return psutil.Process(pid)
+
+
 def get_memory_usage():
-    """return memory usage for the current process"""
+    """Return current process memory usage in MiB, taking a fresh sample."""
     k = 1024.0
     try:
-        # prefer psutil, it works on all platforms including Windows
-        import psutil
-
-        process = psutil.Process(os.getpid())
+        # Cache the handle, not the measurement. A child uses its own PID even
+        # if it inherited the parent's cache through fork.
+        process = _memory_process(os.getpid())
         mem = process.memory_info().rss
         return mem / (k * k)
     except ImportError:
