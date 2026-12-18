@@ -1,8 +1,8 @@
-
 import sys
 import time
 
 from testflo.util import elapsed_str
+
 
 class ResultSummary(object):
     """Writes a test summary after all tests are run."""
@@ -23,7 +23,7 @@ class ResultSummary(object):
         total = 0
         fails = []
         skips = []
-        test_sum_time = 0.
+        test_sum_time = 0.0
 
         write = self.stream.write
 
@@ -31,19 +31,19 @@ class ResultSummary(object):
             for test in tests:
                 total += 1
 
-                if test.status == 'OK':
+                if test.status == "OK":
                     if test.expected_fail:
                         fails.append(self.get_test_name(test))
                     else:
                         oks += 1
-                    test_sum_time += (test.end_time-test.start_time)
-                elif test.status == 'FAIL':
+                    test_sum_time += test.end_time - test.start_time
+                elif test.status == "FAIL":
                     if test.expected_fail:
                         oks += 1
                     else:
                         fails.append(self.get_test_name(test))
-                    test_sum_time += (test.end_time-test.start_time)
-                elif test.status == 'SKIP':
+                    test_sum_time += test.end_time - test.start_time
+                elif test.status == "SKIP":
                     skips.append(self.get_test_name(test))
 
                 yield test
@@ -61,8 +61,9 @@ class ResultSummary(object):
         else:
             write("\n\nOK")
 
-        write("\n\nPassed:  %d\nFailed:  %d\nSkipped: %d\n" %
-                            (oks, len(fails), len(skips)))
+        write(
+            f"\n\nPassed:  {oks}\nFailed:  {len(fails)}\nSkipped: {len(skips)}\n"
+        )
 
         wallclock = time.perf_counter() - self._start_time
 
@@ -70,6 +71,8 @@ class ResultSummary(object):
         if self.options.isolated:
             procstr = " in isolated processes"
         else:
-            procstr = " using %d processes" % self.options.num_procs
-        write("\n\nRan %d test%s%s\nWall clock time:   %s\n\n" %
-                      (total, s, procstr, elapsed_str(wallclock)))
+            procstr = f" using {self.options.num_procs} processes"
+        write(
+            f"\n\nRan {total} test{s}{procstr}\n"
+            f"Wall clock time:   {elapsed_str(wallclock)}\n\n"
+        )

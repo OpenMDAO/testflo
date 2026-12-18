@@ -1,25 +1,69 @@
-from __future__ import print_function
-
 import os
 import sys
 import shutil
 import time
 import warnings
 import traceback
-from inspect import isclass
+from inspect import isclass, iscoroutinefunction, isasyncgenfunction, unwrap, isawaitable, iscoroutine
 import subprocess
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 
 from types import FunctionType
 from io import StringIO
 
-from unittest import TestCase, SkipTest
+from unittest import TestCase, SkipTest, IsolatedAsyncioTestCase
 from unittest.case import _UnexpectedSuccess
 
-from testflo.util import get_module, ismethod, get_memory_usage, \
-                         get_testpath, _options2args, _testing_path
+from testflo.util import (
+    get_module,
+    ismethod,
+    get_memory_usage,
+    get_testpath,
+    _options2args,
+    _testing_path,
+)
 from testflo.utresult import UnitTestResult
 from testflo.devnull import DevNull
+from testflo.pytest_support import (
+    MarkerError, Outcomes, skip_reason, xfail_marker, outcome_exceptions,
+)
+from testflo.procs import (
+    annotate_parallel_spec,
+    closest_mark,
+    proc_cost_for_test,
+    split_nprocs_suffix,
+    ProcMarkerError,
+    have_mpi4py,
+)
+
+
+_running_test = None
+
+
+def _current_test():
+    """Return the active test only in the process actually executing it."""
+    if _running_test is not None and _running_test[0] == os.getpid():
+        return _running_test[1]
+    return None
+
+
+@contextmanager
+def _nicegui_test_context():
+    """Enable NiceGUI's testing behavior without claiming to run under pytest."""
+    # NiceGUI uses is_pytest() as its test-mode switch, including in the reset
+    # used by user_simulation(). Without it, clearing storage creates a script
+    # client and ui.run(root) replaces root with a re-execution of sys.argv[0].
+    # Only adapt an already imported optional dependency, for this test's scope.
+    helpers = sys.modules.get("nicegui.helpers")
+    if helpers is None:
+        yield
+        return
+    original = helpers.is_pytest
+    helpers.is_pytest = lambda: True
+    try:
+        yield
+    finally:
+        helpers.is_pytest = original
 
 
 mpirun_exe = None
@@ -34,8 +78,7 @@ def add_queue_to_env(queue):
     the queue in a subprocess.
     """
     addr = queue._token.address
-    os.environ['TESTFLO_QUEUE'] = "%s:%s:%s" % (addr[0], addr[1],
-                                                queue._token.id)
+    os.environ["TESTFLO_QUEUE"] = f"{addr[0]}:{addr[1]}:{queue._token.id}"
 
 
 class FakeComm(object):
@@ -45,31 +88,38 @@ class FakeComm(object):
 
 
 @contextmanager
-def testcontext(test, cov):
+def _test_context(test, cov):
     if cov is not None:
         cov.start()
         if test.options.dyn_contexts:
             cov.switch_context(test.spec)
 
-    global _testing_path
+    global _testing_path, _running_test
     old_sys_path = sys.path
+    old_running_test = _running_test
+    old_spec = os.environ.get("TESTFLO_SPEC")
+    _running_test = (os.getpid(), test.spec)
 
-    os.environ['TESTFLO_SPEC'] = test.spec
+    os.environ["TESTFLO_SPEC"] = test.spec
 
     _testing_path[0] = test.test_dir
     sys.path = _testing_path
 
     try:
-        yield
+        with ExitStack() as contexts:
+            yield contexts
     except Exception:
-        test.status = 'FAIL'
+        test.status = "FAIL"
         test.err_msg = traceback.format_exc()
     finally:
         if cov is not None:
             cov.stop()
         sys.path = old_sys_path
-        if 'TESTFLO_SPEC' in os.environ:
-            del os.environ['TESTFLO_SPEC']
+        _running_test = old_running_test
+        if old_spec is None:
+            os.environ.pop("TESTFLO_SPEC", None)
+        else:
+            os.environ["TESTFLO_SPEC"] = old_spec
 
 
 class Test(object):
@@ -86,11 +136,19 @@ class Test(object):
         self.test_dir = os.path.dirname(testpath)
 
         self.status = None
-        self.err_msg = ''
+        self.err_msg = ""
         self.mpi = False
 
         self.memory_usage = 0
         self.nprocs = 0
+        # Pool size from pytest.mark.multiprocessing. 0 means the test does
+        # not start its own worker processes.
+        self.mp_procs = 0
+        # Processes this test occupies while running. At least 1.
+        self.proc_cost = 1
+        # Set when an mpi mark lists several sizes. Discovery expands it
+        # into one test per size; those copies do not set this again.
+        self._mpi_sizes = None
         self.isolated = False
         self.start_time = 0
         self.end_time = 0
@@ -99,6 +157,7 @@ class Test(object):
         self.funcname = None
         self.load = (0.0, 0.0, 0.0)
         self.expected_fail = False
+        self.pytest_outcome = None
         self._mod_fixture_first = False
         self._mod_fixture_last = False
         self._tcase_fixture_first = False
@@ -118,22 +177,66 @@ class Test(object):
         """Get the test's module, testcase (if any), function name,
         N_PROCS (for mpi tests) and ISOLATED and set our attributes.
         """
-        with testcontext(self, None):
+        with _test_context(self, None):
             try:
                 mod, self.tcasename, self.funcname = _parse_test_path(self.spec)
                 self.modpath = mod.__name__
             except Exception:
-                self.status = 'FAIL'
+                self.status = "FAIL"
                 self.err_msg = traceback.format_exc()
             else:
                 if self.funcname is None:
-                    self.status = 'FAIL'
-                    self.err_msg = 'ERROR: test function not specified.'
+                    self.status = "FAIL"
+                    self.err_msg = "ERROR: test function not specified."
                 else:
+                    testcase = None
                     if self.tcasename is not None:
                         testcase = getattr(mod, self.tcasename)
-                        self.nprocs = getattr(testcase, 'N_PROCS', 0)
-                        self.isolated = getattr(testcase, 'ISOLATED', False)
+                        self.nprocs = getattr(testcase, "N_PROCS", 0)
+                        self.isolated = getattr(testcase, "ISOLATED", False)
+                    try:
+                        func = getattr(
+                            testcase if testcase is not None else mod, self.funcname
+                        )
+                    except Exception:
+                        func = None
+                    if func is not None:
+                        try:
+                            reason = skip_reason(func, testcase, mod)
+                            if reason is not None:
+                                self.status, self.err_msg = "SKIP", reason
+                            elif closest_mark("parametrize", func, testcase, mod) is not None:
+                                self.status = "SKIP"
+                                self.err_msg = (
+                                    "pytest.mark.parametrize is not supported by testflo; "
+                                    "run this test with pytest."
+                                )
+                            else:
+                                xfail = xfail_marker(func, testcase, mod)
+                                target = unwrap(func)
+                                if xfail is not None and not xfail.run:
+                                    self.status = "FAIL"
+                                    self.expected_fail = True
+                                    self.pytest_outcome = "XFAIL"
+                                    self.err_msg = f"[NOTRUN] {xfail.reason}"
+                                elif isasyncgenfunction(target) or (
+                                    iscoroutinefunction(target) and not (
+                                        testcase is not None
+                                        and issubclass(testcase, IsolatedAsyncioTestCase)
+                                    )
+                                ):
+                                    self.status = "SKIP"
+                                    self.err_msg = (
+                                        "Coroutine and async generator tests require pytest's "
+                                        "async plugins or unittest.IsolatedAsyncioTestCase."
+                                    )
+                                else:
+                                    annotate_parallel_spec(self, func, testcase, mod)
+                        except (MarkerError, ProcMarkerError) as exc:
+                            self.status = "FAIL"
+                            self.err_msg = str(exc)
+                    if self.status is None:
+                        self.proc_cost = proc_cost_for_test(self)
 
         if self.err_msg:
             self.start_time = self.end_time = time.perf_counter()
@@ -152,22 +255,36 @@ class Test(object):
                 stdout = subprocess.DEVNULL
                 stderr = subprocess.PIPE
 
-            p = subprocess.run(cmd, stdout=stdout, stderr=stderr, env=env,
-                               timeout=self.options.timeout, universal_newlines=True)
+            with subprocess.Popen(
+                cmd, stdout=stdout, stderr=stderr, env=env, universal_newlines=True
+            ) as p:
+                try:
+                    output, errors = p.communicate(timeout=self.options.timeout)
+                except subprocess.TimeoutExpired:
+                    # Give MPI launchers a chance to terminate their ranks before
+                    # releasing this test's process reservation. Killing only the
+                    # launcher can leave the ranks running outside the budget.
+                    p.terminate()
+                    try:
+                        p.communicate(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        p.kill()
+                        p.communicate()
+                    raise
 
             if p.returncode != 0:
-                self.status = 'FAIL'
-                self.err_msg = p.stdout if self.options.nocapture else p.stderr
+                self.status = "FAIL"
+                self.err_msg = output if self.options.nocapture else errors
                 result = self
             else:
                 if self.options.nocapture:
-                    print(p.stdout)
+                    print(output)
                 result = queue.get()
         except:
             # we generally shouldn't get here, but just in case,
             # handle it so that the main process doesn't hang at the
             # end when it tries to join all of the concurrent processes.
-            self.status = 'FAIL'
+            self.status = "FAIL"
             self.err_msg = traceback.format_exc()
             result = self
 
@@ -178,9 +295,11 @@ class Test(object):
         then returns the Test object.
         """
 
-        cmd = [sys.executable,
-               os.path.join(os.path.dirname(__file__), 'isolatedrun.py'),
-               self.spec]
+        cmd = [
+            sys.executable,
+            os.path.join(os.path.dirname(__file__), "isolatedrun.py"),
+            self.spec,
+        ]
 
         try:
             result = self._run_subproc(cmd, queue, os.environ)
@@ -188,7 +307,7 @@ class Test(object):
             # we generally shouldn't get here, but just in case,
             # handle it so that the main process doesn't hang at the
             # end when it tries to join all of the concurrent processes.
-            self.status = 'FAIL'
+            self.status = "FAIL"
             self.err_msg = traceback.format_exc()
             result = self
 
@@ -205,10 +324,14 @@ class Test(object):
             if mpirun_exe is None:
                 raise Exception("mpirun or mpiexec was not found in the system path.")
 
-            cmd =  [mpirun_exe, '-n', str(self.nprocs),
-                   sys.executable,
-                   os.path.join(os.path.dirname(__file__), 'mpirun.py'),
-                   self.spec] + _options2args(self.options)
+            cmd = [
+                mpirun_exe,
+                "-n",
+                str(self.nprocs),
+                sys.executable,
+                os.path.join(os.path.dirname(__file__), "mpirun.py"),
+                self.spec,
+            ] + _options2args(self.options)
 
             result = self._run_subproc(cmd, queue, os.environ)
 
@@ -216,7 +339,7 @@ class Test(object):
             # we generally shouldn't get here, but just in case,
             # handle it so that the main process doesn't hang at the
             # end when it tries to join all of the concurrent processes.
-            self.status = 'FAIL'
+            self.status = "FAIL"
             self.err_msg = traceback.format_exc()
             result = self
 
@@ -233,35 +356,41 @@ class Test(object):
 
         MPI = None
         if self.nprocs > 0 and not self.options.nompi:
+            if queue is not None and have_mpi4py():
+                # Initializing MPI belongs to the ranks, not to their launcher.
+                return self._run_mpi(queue)
             try:
                 from mpi4py import MPI
             except ImportError:
                 pass
-            else:
-                if queue is not None:
-                    return self._run_mpi(queue)
         elif self.options.isolated:
             return self._run_isolated(queue)
 
-        with testcontext(self, cov):
+        outcomes = None
+        with _test_context(self, cov) as contexts:
             testpath, _ = get_testpath(self.spec)
             _, mod = get_module(testpath)
+            contexts.enter_context(_nicegui_test_context())
 
-            testcase = getattr(mod, self.tcasename) if self.tcasename is not None else None
+            testcase = (
+                getattr(mod, self.tcasename) if self.tcasename is not None else None
+            )
             funcname, nprocs = (self.funcname, self.nprocs)
+            func = getattr(testcase if testcase is not None else mod, funcname)
+            outcomes = Outcomes(xfail_marker(func, testcase, mod))
 
             mod_setup = mod_teardown = tcase_setup = tcase_teardown = None
 
             if self._mod_fixture_first:
-                mod_setup = getattr(mod, 'setUpModule', None)
+                mod_setup = getattr(mod, "setUpModule", None)
             if self._mod_fixture_last:
-                mod_teardown = getattr(mod, 'tearDownModule', None)
+                mod_teardown = getattr(mod, "tearDownModule", None)
 
             if testcase is not None:
                 if self._tcase_fixture_first:
-                    tcase_setup = getattr(testcase, 'setUpClass', None)
+                    tcase_setup = getattr(testcase, "setUpClass", None)
                 if self._tcase_fixture_last:
-                    tcase_teardown = getattr(testcase, 'tearDownClass', None)
+                    tcase_teardown = getattr(testcase, "tearDownClass", None)
 
                 parent = testcase(methodName=funcname)
                 # if we get here and nprocs > 0, we need
@@ -292,68 +421,86 @@ class Test(object):
 
                 self.start_time = time.perf_counter()
 
-                catch_deps = self.options.show_deprecations or self.options.deprecations_report
+                catch_deps = (
+                    self.options.show_deprecations or self.options.deprecations_report
+                )
                 raise_deps = self.options.disallow_deprecations
 
-                with warnings.catch_warnings(record=True) if catch_deps else nullcontext() as w:
-
+                with (
+                    warnings.catch_warnings(record=True)
+                    if catch_deps
+                    else nullcontext() as w
+                ):
                     if raise_deps:
                         # raise deprecation warnings as exceptions
                         warnings.filterwarnings("error", category=DeprecationWarning)
-                        warnings.filterwarnings("error", category=PendingDeprecationWarning)
+                        warnings.filterwarnings(
+                            "error", category=PendingDeprecationWarning
+                        )
                     elif catch_deps:
                         # catch all locations where deprecation warning is triggered
                         warnings.filterwarnings("always", category=DeprecationWarning)
-                        warnings.filterwarnings("always", category=PendingDeprecationWarning)
+                        warnings.filterwarnings(
+                            "always", category=PendingDeprecationWarning
+                        )
 
                     # if there's a module setup, run it
                     if mod_setup:
-                        status, expected = _try_call(mod_setup)
-                        if status != 'OK':
+                        status, expected = _try_call(mod_setup, outcomes)
+                        if status != "OK":
                             done = True
-                            mod_teardown = None # don't do teardown if setup failed
+                            mod_teardown = None  # don't do teardown if setup failed
 
                     # handle @unittest.skip class decorator
-                    if not done and hasattr(parent, '__unittest_skip__') and parent.__unittest_skip__:
-                        sys.stderr.write("%s\n" % parent.__unittest_skip_why__)
-                        status = 'SKIP'
+                    if (
+                        not done
+                        and hasattr(parent, "__unittest_skip__")
+                        and parent.__unittest_skip__
+                    ):
+                        sys.stderr.write(f"{parent.__unittest_skip_why__}\n")
+                        status = "SKIP"
                         done = True
                         tcase_setup = None
                         tcase_teardown = None
 
                     if testcase is None:
                         if not done:
-                            status, expected2 = _try_call(getattr(parent, funcname))
+                            status, expected2 = _try_call(getattr(parent, funcname), outcomes)
                         self.err_msg = errstream.getvalue()
-                    else: # use unittest code to run the test and handle subtests
+                    else:  # use unittest code to run the test and handle subtests
                         if tcase_setup:
-                            status, expected = _try_call(tcase_setup)
-                            if status != 'OK':
+                            status, expected = _try_call(tcase_setup, outcomes)
+                            if status != "OK":
                                 done = True
                                 tcase_teardown = None
 
-                        result= UnitTestResult()
-                        parent.run(result)
-                        tname, data = result._tests.popitem()
-                        tc, status, err, ut_subtests = data
-                        stream_val = errstream.getvalue()
-                        if stream_val:
-                            stream_val += '\n'
+                        if done:
+                            self.err_msg = errstream.getvalue()
                         else:
-                            stream_val = ''
-                        if ut_subtests:
-                            end_time = time.perf_counter()
-                            for sub, err in ut_subtests:
-                                subtest = SubTest(sub._subDescription(), self.spec, self.options)
-                                subtest.status = status
-                                subtest.err_msg = stream_val + err
-                                subtest.start_time = self.start_time
-                                subtest.end_time = end_time
-                                subtest.memory_usage = get_memory_usage()
-                                subs.append(subtest)
-                        else:
-                            if err:
-                                self.err_msg = stream_val + err
+                            result = UnitTestResult(outcomes=outcomes)
+                            parent.run(result)
+                            tname, data = result._tests.popitem()
+                            tc, status, err, ut_subtests = data
+                            stream_val = errstream.getvalue()
+                            if stream_val:
+                                stream_val += "\n"
+                            else:
+                                stream_val = ""
+                            if ut_subtests:
+                                end_time = time.perf_counter()
+                                for sub, err in ut_subtests:
+                                    subtest = SubTest(
+                                        sub._subDescription(), self.spec, self.options
+                                    )
+                                    subtest.status = status
+                                    subtest.err_msg = stream_val + err
+                                    subtest.start_time = self.start_time
+                                    subtest.end_time = end_time
+                                    subtest.memory_usage = get_memory_usage()
+                                    subs.append(subtest)
+                            else:
+                                if err:
+                                    self.err_msg = stream_val + err
 
                     self.end_time = time.perf_counter()
                     self.status = status
@@ -366,15 +513,18 @@ class Test(object):
                     if mod_teardown:
                         _try_call(mod_teardown)
 
-                    if sys.platform == 'win32':
+                    if sys.platform == "win32":
                         self.load = (0.0, 0.0, 0.0)
                     else:
                         self.load = os.getloadavg()
 
                     if catch_deps and w:
-                        deprecations = [wm for wm in w
-                                        if wm.category is DeprecationWarning
-                                        or wm.category is PendingDeprecationWarning]
+                        deprecations = [
+                            wm
+                            for wm in w
+                            if wm.category is DeprecationWarning
+                            or wm.category is PendingDeprecationWarning
+                        ]
                         for wm in deprecations:
                             msg = str(wm.message)
                             dep = self.deprecations.get(msg, set())
@@ -385,6 +535,9 @@ class Test(object):
                 sys.stderr = old_err
                 sys.stdout = old_out
 
+        if outcomes is not None:
+            for result in subs or (self,):
+                outcomes.apply(result)
         if subs:
             return subs
         return self
@@ -398,13 +551,13 @@ class Test(object):
         """
         testpath, rest = get_testpath(self.spec)
         fname = os.path.basename(testpath)
-        return ':'.join((fname, rest))
+        return ":".join((fname, rest))
 
     def __str__(self):
         if self.err_msg:
-            return "%s: %s\n%s" % (self.spec, self.status, self.err_msg)
+            return f"{self.spec}: {self.status}\n{self.err_msg}"
         else:
-            return "%s: %s" % (self.spec, self.status)
+            return f"{self.spec}: {self.status}"
 
 
 class SubTest(Test):
@@ -422,12 +575,15 @@ class SubTest(Test):
         self.submsg = submsg
 
     def __str__(self):
-        return "%s: %s %s\n%s" % (self.spec, self.submsg, self.status, self.err_msg)
+        return f"{self.spec}: {self.submsg} {self.status}\n{self.err_msg}"
 
 
 def _parse_test_path(testspec):
     """Return a tuple of the form (module, testcase, func)
     based on the given testspec.
+
+    A ``[nprocs=N]`` suffix, added when one test is run at several MPI
+    sizes, is not part of the function name.
 
     The format of testspec is one of the following:
         <module>
@@ -439,46 +595,58 @@ def _parse_test_path(testspec):
     file system path to the .py file.  A value of None in the tuple
     indicates that that part of the testspec was not present.
     """
+    testspec, _ = split_nprocs_suffix(testspec)
     testpath, rest = get_testpath(testspec)
     _, mod = get_module(testpath)
 
     funcname = tcasename = None
 
     if rest:
-        objname, _, funcname = rest.partition('.')
+        objname, _, funcname = rest.partition(".")
         obj = getattr(mod, objname)
         if isclass(obj) and issubclass(obj, TestCase):
             tcasename = objname
             if funcname:
                 meth = getattr(obj, funcname)
                 if not ismethod(meth):
-                    raise TypeError("'%s' is not a method." % rest)
+                    raise TypeError(f"'{rest}' is not a method.")
         elif isinstance(obj, FunctionType):
             funcname = obj.__name__
         else:
-            raise TypeError("'%s' is not a TestCase or a function." %
-                            objname)
+            raise TypeError(f"'{objname}' is not a TestCase or a function.")
 
     return (mod, tcasename, funcname)
 
 
-def _try_call(func):
+def _try_call(func, outcomes=None):
     """Calls the given method, captures stdout and stderr,
     and returns the status (OK, SKIP, FAIL).
     """
-    status = 'OK'
-    expected = getattr(func, '__unittest_expecting_failure__', False)
+    status = "OK"
+    expected = getattr(func, "__unittest_expecting_failure__", False)
 
     try:
-        func()
-    except SkipTest as e:
-        status = 'SKIP'
+        returned = func()
+        if isawaitable(returned):
+            if iscoroutine(returned):
+                returned.close()
+            status = "SKIP"
+            sys.stderr.write("Test returned an unsupported awaitable; use pytest or IsolatedAsyncioTestCase.")
+    except (SkipTest, *outcome_exceptions("skip")) as e:
+        status = "SKIP"
+        sys.stderr.write(str(e))
+    except outcome_exceptions("xfail") as e:
+        status, expected = "FAIL", True
+        if outcomes is not None:
+            outcomes.error(e)
         sys.stderr.write(str(e))
     except _UnexpectedSuccess:
-        status = 'OK'
+        status = "OK"
         expected = True
-    except Exception:
-        status = 'FAIL'
+    except Exception as exc:
+        status = "FAIL"
+        if outcomes is not None:
+            outcomes.error(exc)
         sys.stderr.write(traceback.format_exc())
 
     return status, expected

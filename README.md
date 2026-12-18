@@ -55,6 +55,112 @@ tests are executed in different directories to prevent that file from being
 corrupted.  If your tests are not written to run concurrently, you can always
 just run them with `testflo -n 1` and run them in serial instead.
 
+Developing testflo
+-----------------
+
+Install the checkout into the active Python environment before testing it:
+
+```
+python -m pip install -e ".[test]"
+testflo .
+```
+
+The editable install makes the `testflo` command and its subprocesses use the
+checkout. Without it, an older installed copy may run even from this directory.
+The self-test suite deliberately exercises failures, unexpected successes, and
+skips: its expected result includes eight failures and eleven skips, with exit
+status 1. CI checks these outcomes in serial, concurrent, and directory discovery
+runs.
+
+Third-party test contexts
+-------------------------
+
+Testflo honors pytest's `skip`, `skipif`, and `xfail` markers on functions,
+methods, classes, and modules, including stacked and inherited markers. Boolean
+and string conditions are supported; strings use the test's globals plus `os`,
+`sys`, and `platform`. Invalid conditions fail with an explanation.
+
+`xfail` supports `run=False`, exception restrictions through `raises=`, and
+`strict=True`. An unexpected pass fails only with `strict=True`; the default is
+non-strict. Verbose output labels these outcomes as `XFAIL`, `XPASS`, or
+`XPASS(strict)`. Expected failures count toward testflo's passed total and are
+excluded from the saved failures file. Runtime calls to `pytest.skip()` and
+`pytest.xfail()` are also recognized. Pytest configuration files and plugin hooks
+are not used to set marker defaults or provide evaluation namespaces.
+
+Plain coroutine and async-generator tests are skipped with a reason, even when
+marked with an async pytest plugin. Async methods on `IsolatedAsyncioTestCase`
+continue to run through unittest; async-generator methods remain unsupported.
+The optional `test` extra installs pytest for testflo's own integration tests;
+pytest is not a runtime dependency of testflo.
+
+Tests marked with `pytest.mark.parametrize` are reported as skipped, with a reason
+explaining that pytest is required to run them. Testflo does not generate their
+parameter cases or supply parameter values. This also applies to marks inherited
+from a test class or declared for an entire module.
+
+For tests that import NiceGUI, testflo enables NiceGUI's test-mode helper for the
+execution of each test and restores it afterward. NiceGUI's user simulation uses
+this helper to reset state without entering script mode and re-executing the
+test runner. This does not set `PYTEST_CURRENT_TEST` or require NiceGUI to be
+installed. Without this helper, NiceGUI can re-execute __main__, causing a full recursive 
+testflo run to occur within a test.
+
+Parallel scheduling and memory
+------------------------------
+
+By default, methods in one `TestCase` stay on the same runner worker. Module-level
+test functions likewise stay together. This avoids spreading compilation caches
+and other expensive runtime state across every worker. `--group-by=module` keeps
+an entire module together; `--group-by=test` distributes individual tests as before.
+Module and class fixtures stay together in every mode.
+
+Concurrent discovery runs in a short-lived process and finishes before runner
+workers start. Imports needed only for discovery therefore do not remain resident
+in the controller throughout the run.
+
+`-n N` sets the number of runner workers, as in pytest-xdist. Without `-n` or a
+`num_procs` config setting, testflo uses the available CPU cores, respecting CPU
+affinity where the platform supports it. `-n 1` runs tests one at a time.
+
+Process allocation is managed automatically. A serial test costs one slot, an
+MPI test costs its `N_PROCS` (or `pytest.mark.mpi`) size, and a test marked
+`pytest.mark.multiprocessing(M)` costs `M` slots. 
+
+The controller considers both active scopes and scopes still waiting for a worker
+before dispatching each test. One smaller request may pass a waiting request to
+fill unused slots; further bypasses wait until the older request runs. Each method
+reserves its own cost, including inside a group with class or module fixtures.
+Larger scopes start early, reducing the long tail from large classes, and results
+are reported after every test.
+
+The process limit describes active test work. To control memory retained between
+tests, testflo also runs garbage collection when a worker's memory grows by
+64 MiB. If cleanup leaves a worker above its memory allowance, it exits after
+finishing its current class or module fixture group. Its replacement starts only
+when another group needs that worker. Coverage is saved before the old worker
+exits. Ordinary workers keep their imports and compilation caches. Workers also
+exit once no more groups need them, releasing memory while the final groups finish.
+
+The allowance is at most 1 GiB per worker. When psutil is installed, workers share
+one quarter of physical RAM if that gives a smaller allowance. This controls
+accumulation between groups; an individual test or fixture group can exceed it
+while running. `-n 1` collects garbage without restarting the main process.
+
+Resident interpreters, native thread pools, and a test's own children also consume
+memory. Reducing `-n` reduces the number of resident runner workers. Worker count
+and grouping can be saved in `~/.testflo` or a file passed with `--config`:
+
+```ini
+[testflo]
+num_procs = 4
+group_by = class
+```
+
+For MPI or isolated tests, `--timeout` first asks the launcher to terminate so it
+can clean up its children. If it has not exited after ten more seconds, testflo
+kills it. MPI is initialized inside the launched ranks rather than their runner.
+
 The following is an example of what an MPI unit test looks like.  To tell
 testflo that a TestCase is an MPI TestCase, you add a class attribute
 called N_PROCS to it and set it to the number of MPI processes to use for the

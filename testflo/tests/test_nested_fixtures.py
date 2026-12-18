@@ -1,33 +1,33 @@
-
 import os
 
 import unittest
 
 modpid = None
 
+
 def setUpModule():
     global modpid
     modpid = os.getpid()
-    print("\ncalled setUpModule from pid %d\n" % modpid)
+    print(f"\ncalled setUpModule from pid {modpid}\n")
+
 
 def tearDownModule():
     global modpid
     mypid = os.getpid()
     assert mypid == modpid
-    print("\ncalled tearDownModule from pid %d\n" % mypid)
+    print(f"\ncalled tearDownModule from pid {mypid}\n")
 
 
 class TestfloTestCaseWFixture2(unittest.TestCase):
-
     @classmethod
     def setUpClass(cls):
         cls.pid = os.getpid()
-        print("\nsetting up %s, pid=%d\n" % (cls.__name__, cls.pid))
+        print(f"\nsetting up {cls.__name__}, pid={cls.pid}\n")
 
     @classmethod
     def tearDownClass(cls):
         assert os.getpid() == cls.pid
-        print("\ntearing down %s, pid=%d\n" % (cls.__name__, cls.pid))
+        print(f"\ntearing down {cls.__name__}, pid={cls.pid}\n")
 
     def test_tcase_grouped_ok(self):
         assert os.getpid() == self.pid
@@ -63,5 +63,5 @@ class SkippedTestCase2(unittest.TestCase):
         self.fail("This test should have been skipped.")
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     unittest.main()

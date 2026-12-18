@@ -1,30 +1,126 @@
-
 import traceback
+import multiprocessing
 from inspect import getmembers, isclass, isfunction
 from importlib import import_module
 from unittest import TestCase
-from fnmatch import fnmatchcase
+from fnmatch import fnmatch, fnmatchcase
 
 from os.path import basename, dirname, isdir
 
 from testflo.util import find_files, get_module, get_testpath, ismethod
 from testflo.test import Test
+from testflo.procs import with_nprocs_suffix
+
+
+def make_discoverer(options):
+    """Build discovery filters in the process that imports the tests."""
+    always_skip = {
+        "site-packages",
+        "dist-packages",
+        "__pycache__",
+        "build",
+        "_build",
+        ".pixi",
+    }
+
+    def dir_exclude(directory):
+        name = basename(directory)
+        return name in always_skip or any(
+            fnmatch(name, skip) for skip in options.skip_dirs
+        )
+
+    def func_match(name):
+        if options.benchmark:
+            return fnmatchcase(name, "benchmark*")
+        return not any(
+            fnmatchcase(name, pattern) for pattern in options.excludes
+        ) and any(fnmatchcase(name, pattern) for pattern in options.test_glob)
+
+    return TestDiscoverer(
+        options,
+        module_pattern="benchmark*.py" if options.benchmark else "test*.py",
+        func_match=func_match,
+        dir_exclude=dir_exclude,
+    )
+
+
+def _collect_in_child(options, specs, connection):
+    """Send lightweight test descriptions; release all discovery imports on exit."""
+    from testflo.cover import setup_coverage
+
+    cov = setup_coverage(options)
+    try:
+        if cov:
+            cov.start()
+        try:
+            jobs = list(make_discoverer(options).get_iter(specs))
+        except Exception:
+            connection.send((False, traceback.format_exc()))
+        else:
+            connection.send((True, jobs))
+    finally:
+        if cov:
+            cov.stop()
+            cov.save()
+        connection.close()
+
+
+def discover_in_subprocess(options, specs):
+    """Collect before starting workers, keeping test imports out of the controller."""
+    ctx = multiprocessing.get_context("spawn")
+    reader, writer = ctx.Pipe(duplex=False)
+    proc = ctx.Process(target=_collect_in_child, args=(options, list(specs), writer))
+    proc.start()
+    writer.close()
+    try:
+        try:
+            ok, result = reader.recv()
+        except EOFError:
+            proc.join()
+            raise RuntimeError(
+                f"test discovery exited without results (code {proc.exitcode})"
+            )
+        proc.join()
+        if not ok:
+            raise RuntimeError(f"test discovery failed:\n{result}")
+        yield from result
+    finally:
+        reader.close()
+        if proc.is_alive():
+            proc.terminate()
+        proc.join()
+
+
+def _expand_mpi_variants(test):
+    """One Test per MPI size when a mark lists more than one.
+
+    ``@pytest.mark.mpi([2, 4])`` becomes two tests whose specs end in
+    ``[nprocs=2]`` and ``[nprocs=4]``. A single size is unchanged.
+    """
+    sizes = getattr(test, "_mpi_sizes", None)
+    if not sizes or len(sizes) < 2:
+        return (test,)
+    return tuple(Test(with_nprocs_suffix(test.spec, n), test.options) for n in sizes)
+
 
 def _has_class_fixture(tcase):
     if tcase is not None:
         for klass in tcase.__mro__:
             if klass is TestCase:
                 break
-            if 'setUpClass' in klass.__dict__ or 'tearDownClass' in klass.__dict__:
-                return  True
+            if "setUpClass" in klass.__dict__ or "tearDownClass" in klass.__dict__:
+                return True
     return False
 
 
 class TestDiscoverer(object):
-
-    def __init__(self, options, module_pattern='test*.py',
-                 func_match=lambda f: fnmatchcase(f, 'test*'),
-                 dir_exclude=None):
+    def __init__(
+        self,
+        options,
+        module_pattern="test*.py",
+        func_match=lambda f: fnmatchcase(f, "test*"),
+        dir_exclude=None,
+    ):
         self.options = options
         self.module_pattern = module_pattern
         self.func_match = func_match
@@ -38,6 +134,26 @@ class TestDiscoverer(object):
         self._tcase_fixture_groups = {}
 
     def get_iter(self, input_iter):
+        """Keep a class (or module) on one worker without altering fixture boundaries."""
+        mode = getattr(self.options, "group_by", None) or "class"
+        if mode == "test":
+            yield from self._get_iter(input_iter)
+            return
+        groups = {}
+        for job in self._get_iter(input_iter):
+            tests = list(job)
+            first = tests[0]
+            module_fixture = first.modpath in self._mod_fixture_groups
+            key = (
+                first.modpath,
+                None if mode == "module" or module_fixture else first.tcasename,
+            )
+            if first.modpath is None:
+                key = (None, first.spec)
+            groups.setdefault(key, []).extend(tests)
+        yield from groups.values()
+
+    def _get_iter(self, input_iter):
         """Returns an iterator of Test objects
         based on the starting list of directories/modules/testspecs.
         """
@@ -49,11 +165,12 @@ class TestDiscoverer(object):
                 itr = self._testspec_iter
 
             for result in itr(tests):
-                if result.spec not in seen:
-                    seen.add(result.spec)
-                    result = self._filter(result)
-                    if result is not None:
-                        yield result
+                for result in _expand_mpi_variants(result):
+                    if result.spec not in seen:
+                        seen.add(result.spec)
+                        result = self._filter(result)
+                        if result is not None:
+                            yield result
 
         # Every test left has been group together either by module or
         # TestCase or both, due to the presence of module or testcase class level
@@ -103,7 +220,7 @@ class TestDiscoverer(object):
         mod = import_module(test.modpath)
         if test.modpath in self._mod_fixture_groups:
             self._mod_fixture_groups[test.modpath].append(test)
-        elif hasattr(mod, 'setUpModule') or hasattr(mod, 'tearDownModule'):
+        elif hasattr(mod, "setUpModule") or hasattr(mod, "tearDownModule"):
             self._mod_fixture_groups[test.modpath] = [test]
 
         full_tcase = (test.modpath, test.tcasename)
@@ -113,8 +230,10 @@ class TestDiscoverer(object):
         elif _has_class_fixture(testcase):
             self._tcase_fixture_groups[full_tcase] = [test]
 
-        if not (test.modpath in self._mod_fixture_groups or
-                full_tcase in self._tcase_fixture_groups):
+        if not (
+            test.modpath in self._mod_fixture_groups
+            or full_tcase in self._tcase_fixture_groups
+        ):
             return test
 
     def _dir_iter(self, dname):
@@ -122,8 +241,10 @@ class TestDiscoverer(object):
         directory and its subdirectories. Returns an iterator
         of Test objects.
         """
-        for f in find_files(dname, match=self.module_pattern, direxclude=self.dir_exclude):
-            if not basename(f).startswith('__init__.'):
+        for f in find_files(
+            dname, match=self.module_pattern, direxclude=self.dir_exclude
+        ):
+            if not basename(f).startswith("__init__."):
                 for result in self._module_iter(f):
                     yield result
 
@@ -135,12 +256,12 @@ class TestDiscoverer(object):
         try:
             fname, mod = get_module(filename)
         except:
-            t =  Test(filename, self.options)
-            t.status = 'FAIL'
-            t.err_msg=traceback.format_exc()
+            t = Test(filename, self.options)
+            t.status = "FAIL"
+            t.err_msg = traceback.format_exc()
             yield t
         else:
-            if basename(fname).startswith('__init__.'):
+            if basename(fname).startswith("__init__."):
                 for result in self._dir_iter(dirname(fname)):
                     yield result
             else:
@@ -150,16 +271,16 @@ class TestDiscoverer(object):
                             yield result
 
                     elif isfunction(obj) and self.func_match(name):
-                        yield Test(':'.join((filename, obj.__name__)), self.options)
+                        yield Test(":".join((filename, obj.__name__)), self.options)
 
     def _testcase_iter(self, fname, testcase):
         """Returns an iterator of Test objects coming from a given
         TestCase class.
         """
-        tcname = ':'.join((fname, testcase.__name__))
+        tcname = ":".join((fname, testcase.__name__))
         for name, _ in getmembers(testcase, ismethod):
             if self.func_match(name):
-                yield Test('.'.join((tcname, name)), self.options)
+                yield Test(".".join((tcname, name)), self.options)
 
     def _testspec_iter(self, testspec):
         """Returns an iterator of Test objects found in the
@@ -176,7 +297,7 @@ class TestDiscoverer(object):
 
         module, rest = get_testpath(testspec)
         if rest:
-            tcasename, _, method = rest.partition('.')
+            tcasename, _, method = rest.partition(".")
             if method:
                 yield Test(testspec, self.options)
             else:  # could be a test function or a TestCase
@@ -184,14 +305,14 @@ class TestDiscoverer(object):
                     fname, mod = get_module(module)
                 except:
                     t = Test(testspec, self.options)
-                    t.status = 'FAIL'
+                    t.status = "FAIL"
                     t.err_msg = traceback.format_exc()
                     return
                 try:
                     tcase = get_testcase(fname, mod, tcasename)
                 except (AttributeError, TypeError):
                     t = Test(testspec, self.options)
-                    t.status = 'FAIL'
+                    t.status = "FAIL"
                     t.err_msg = traceback.format_exc()
                     yield t
                 else:
@@ -210,10 +331,10 @@ def get_testcase(filename, mod, tcasename):
     try:
         tcase = getattr(mod, tcasename)
     except AttributeError:
-        raise AttributeError("Couldn't find TestCase '%s' in module '%s'" %
-                               (tcasename, filename))
+        raise AttributeError(
+            f"Couldn't find TestCase '{tcasename}' in module '{filename}'"
+        )
     if issubclass(tcase, TestCase):
         return tcase
     else:
-        raise TypeError("'%s' in file '%s' is not a TestCase." %
-                        (tcasename, filename))
+        raise TypeError(f"'{tcasename}' in file '{filename}' is not a TestCase.")

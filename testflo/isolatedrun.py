@@ -1,11 +1,9 @@
-
 """
 This is meant to be executed as a subprocess of testflo.
 
 """
 
-if __name__ == '__main__':
-
+if __name__ == "__main__":
     import sys
     import os
     import traceback
@@ -16,7 +14,7 @@ if __name__ == '__main__':
     from testflo.cover import setup_coverage
 
     queue = get_client_queue()
-    os.environ['TESTFLO_QUEUE'] = ''
+    os.environ["TESTFLO_QUEUE"] = ""
 
     options = get_options()
     test = None
@@ -28,10 +26,10 @@ if __name__ == '__main__':
 
     try:
         test = Test(sys.argv[1], options)
-        test.nocapture = True # so we don't lose stdout
+        test.nocapture = True  # so we don't lose stdout
         test.run(cov=cov)
     except:
-        test.status = 'FAIL'
+        test.status = "FAIL"
         test.err_msg = traceback.format_exc()
     finally:
         sys.stdout.flush()
