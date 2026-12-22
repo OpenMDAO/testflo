@@ -367,6 +367,7 @@ class Test(object):
             return self._run_isolated(queue)
 
         outcomes = None
+        subs = []  # used after the context, including when setup fails early
         with _test_context(self, cov) as contexts:
             testpath, _ = get_testpath(self.spec)
             _, mod = get_module(testpath)
@@ -411,7 +412,6 @@ class Test(object):
 
             done = False
             expected = expected2 = expected3 = False
-            subs = []
 
             try:
                 old_err = sys.stderr
